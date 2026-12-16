@@ -60,6 +60,7 @@ function showLogin(message = '') {
   outline.hidden = true;
   content.innerHTML = `<div class="eyebrow">Louisiana HCBS continuing education</div>
     <h1>2026 End-of-Year DSW Training</h1>
+    <p>This course counts toward the annual eight hours of continuing education for current DSWs.</p>
     <p>Work through nine narrated modules, complete the practice activities and pass the final assessment.</p>
     <p>Allow about 50 minutes for a first-attempt completion. Breaks and retakes can add time.</p>
     <form id="login">
@@ -119,18 +120,11 @@ function timer(label, value) {
   return `<p class="progress">${label} <strong id="remaining">${clock(value)}</strong></p>`;
 }
 
-function certificate() {
-  const cert = state.certificate;
-  const date = new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'America/Chicago' }).format(new Date(cert.completed_at));
-  const minutes = Math.floor(cert.eoy_verified_active_seconds / 60);
-  return `<article id="certificate"><p>Heaven-On-Earth Network of Mamou, LLC</p>
-    <h1>Certificate of Completion</h1><p class="cert-name">${esc(cert.employee_name)}</p>
-    <p>Completed the <strong>2026 End-of-Year DSW Training</strong></p>
-    <p><strong>${minutes} minutes of verified active training</strong></p>
-    <p>${esc(date)} · Final score ${cert.score}%</p>
-    <p>Certificate ${esc(cert.certificate_number)}</p>
-    <p>1321 Fourth St., Mamou, LA 70554 · 337-468-2730 · office@hoenmamou.com</p></article>
-    <div class="actions"><button id="print">Print or save certificate as PDF</button></div>`;
+function completionMessage() {
+  return `<section class="completion" aria-labelledby="completion-title">
+    <h1 id="completion-title">Your training has been recorded.</h1>
+    <p>2026 End-of-Year DSW Training</p>
+  </section>`;
 }
 
 function render(updated) {
@@ -144,7 +138,7 @@ function render(updated) {
   const lesson = state.lesson;
   const final = state.phase === 'final';
   let body;
-  if (state.phase === 'complete') body = certificate();
+  if (state.phase === 'complete') body = completionMessage();
   else if (state.phase === 'audio') {
     body = `<p>${lesson.review_required ? 'Review the full lesson before retrying the knowledge check.' : 'Listen to the full lesson to unlock the practice activity.'}</p>
       <div class="actions"><button id="play" type="button">Play narration</button>
@@ -186,7 +180,6 @@ function render(updated) {
     const data = new FormData(event.currentTarget);
     transition('submit', state.quiz.map((_, index) => Number(data.get('question-' + index))));
   });
-  if ($('print')) $('print').onclick = () => window.print();
   content.focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
