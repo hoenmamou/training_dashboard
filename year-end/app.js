@@ -19,18 +19,20 @@ let lastPlaybackPosition;
 let pending = Promise.resolve();
 let failed = false;
 let transitioning = false;
+const codeCooldowns = new Map();
+const codeDelayMs = 60000;
 
 function status(message) {
   const box = $('status');
   if (box) box.textContent = message;
 }
 
-function action(name, answers) {
+function action(name, answers, attested) {
   const task = pending.then(async () => {
     const response = await fetch(base + '/functions/v1/end-of-year-dsw', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', apikey: config.publishableKey, Authorization: 'Bearer ' + accessToken },
-      body: JSON.stringify({ tab, action: name, answers }),
+      body: JSON.stringify({ tab, action: name, answers, attested }),
     });
     const data = await response.json().catch(() => ({}));
     if (response.status === 401) {
@@ -56,37 +58,108 @@ function showError(error) {
   $('reopen')?.removeAttribute('hidden');
 }
 
-function showLogin(message = '') {
+function authRequest(path, data) {
+  return fetch(base + '/auth/v1/' + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', apikey: config.publishableKey },
+    body: JSON.stringify(data),
+  });
+}
+
+function renderAccess(form, message = '') {
   outline.hidden = true;
   content.innerHTML = `<div class="eyebrow">Louisiana HCBS continuing education</div>
     <h1>2026 End-of-Year DSW Training</h1>
     <p>This course counts toward the annual eight hours of continuing education for current DSWs.</p>
     <p>Work through nine narrated modules, complete the practice activities and pass the final assessment.</p>
     <p>Allow about 50 minutes for a first-attempt completion. Breaks and retakes can add time.</p>
-    <form id="login">
-      <label for="email">Staff email</label><input id="email" type="email" autocomplete="username" required>
-      <label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required>
-      <button type="submit" ${config.publishableKey ? '' : 'disabled'}>Sign in</button>
-    </form>
-    <p class="status" id="status" role="status">${esc(message || (config.publishableKey ? '' : 'Staff sign-in is pending course setup.'))}</p>`;
-  $('login').addEventListener('submit', async event => {
+    ${form}
+    <p class="status" id="status" role="status">${esc(message || (config.publishableKey ? '' : 'Staff access is pending course setup.'))}</p>`;
+}
+
+async function requestEmailCode(email, button) {
+  if (button.disabled) return;
+  if ((codeCooldowns.get(email) ?? 0) > Date.now()) {
+    showCodeForm(email);
+    return;
+  }
+  button.disabled = true;
+  codeCooldowns.set(email, Date.now() + codeDelayMs);
+  try {
+    // The same message goes to every address, including addresses outside the staff roster.
+    await authRequest('otp', { email, create_user: false });
+    if (button.isConnected) showCodeForm(email);
+  } catch {
+    codeCooldowns.delete(email);
+    if (button.isConnected) {
+      status('The connection was interrupted. Check your internet connection and try again.');
+      button.disabled = false;
+    }
+  }
+}
+
+function showLogin(message = '', email = '') {
+  renderAccess(`<form id="login">
+      <label for="email">Staff email on file</label>
+      <input id="email" type="email" autocomplete="email" value="${esc(email)}" required>
+      <button type="submit" ${config.publishableKey ? '' : 'disabled'}>Send email code</button>
+    </form>`, message);
+  const field = $('email');
+  field.focus();
+  $('login').addEventListener('submit', event => {
     event.preventDefault();
+    requestEmailCode(field.value.trim().toLowerCase(), event.currentTarget.querySelector('button'));
+  });
+}
+
+function showCodeForm(email) {
+  renderAccess(`<p>If this email is on file, we’ll send a one-time code to <strong>${esc(email)}</strong>.</p>
+    <form id="code-form">
+      <label for="email-code">One-time email code</label>
+      <input id="email-code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6,10}" maxlength="10" required>
+      <button type="submit">Verify code and open training</button>
+    </form>
+    <div class="actions"><button id="resend-code" class="secondary" type="button">Resend code</button>
+      <button id="change-email" class="secondary" type="button">Change email</button></div>`);
+  const resend = $('resend-code');
+  const change = $('change-email');
+  const field = $('email-code');
+  let verifying = false;
+  const updateResend = () => {
+    if ($('resend-code') !== resend) return;
+    const seconds = Math.max(0, Math.ceil(((codeCooldowns.get(email) ?? 0) - Date.now()) / 1000));
+    resend.disabled = verifying || seconds > 0;
+    resend.textContent = seconds ? 'Resend code in ' + seconds + 's' : 'Resend code';
+    if (seconds) window.setTimeout(updateResend, 1000);
+  };
+  updateResend();
+  resend.addEventListener('click', () => requestEmailCode(email, resend));
+  change.addEventListener('click', () => showLogin('', email));
+  field.focus();
+  $('code-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (verifying) return;
     const button = event.currentTarget.querySelector('button');
+    verifying = true;
     button.disabled = true;
+    change.disabled = true;
+    resend.disabled = true;
     try {
-      const response = await fetch(base + '/auth/v1/token?grant_type=password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', apikey: config.publishableKey },
-        body: JSON.stringify({ email: $('email').value.trim(), password: $('password').value }),
-      });
-      if (!response.ok) throw new Error('Sign-in failed. Check your staff email and password or contact the office.');
+      const response = await authRequest('verify', { email, token: field.value.trim(), type: 'email' })
+        .catch(() => { throw new Error('The connection was interrupted. Check your internet connection and try again.'); });
+      if (!response.ok) throw new Error('That code could not be verified. Check the code or request a new one.');
       const data = await response.json();
+      if (typeof data.access_token !== 'string' || !data.access_token) throw new Error('That code could not be verified. Request a new one and try again.');
       accessToken = data.access_token;
       sessionStorage.setItem(sessionKey, accessToken);
       await open();
     } catch (error) {
       status(error.message);
+      verifying = false;
       button.disabled = false;
+      change.disabled = false;
+      if ((codeCooldowns.get(email) ?? 0) <= Date.now()) resend.disabled = false;
+      field.focus();
     }
   });
 }
@@ -111,9 +184,12 @@ function renderOutline() {
 }
 
 function assessment() {
+  const final = state.phase === 'final';
   return `<form id="assessment">${state.quiz.map((item, index) => `<fieldset><legend>${index + 1}. ${esc(item.prompt)}</legend>
     ${item.options.map((option, value) => `<label><input type="radio" name="question-${index}" value="${value}" required> <span>${esc(option)}</span></label>`).join('')}
-    </fieldset>`).join('')}<button id="next" type="submit" ${state.phase === 'final' && state.final_ms < 180000 ? 'disabled' : ''}>Submit answers</button></form>`;
+    </fieldset>`).join('')}
+    ${final ? '<fieldset><legend>Training confirmation</legend><label><input type="checkbox" name="attestation" value="yes" required> <span>I completed this training and answered the final assessment questions myself.</span></label></fieldset>' : ''}
+    <button id="next" type="submit" ${final && state.final_ms < 180000 ? 'disabled' : ''}>Submit answers</button></form>`;
 }
 
 function timer(label, value) {
@@ -178,7 +254,17 @@ function render(updated) {
   $('assessment')?.addEventListener('submit', event => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
-    transition('submit', state.quiz.map((_, index) => Number(data.get('question-' + index))));
+    const attested = final ? data.get('attestation') === 'yes' : undefined;
+    if (final && !attested) {
+      status('Confirm that you completed the training yourself before submitting.');
+      return;
+    }
+    const answers = state.quiz.map((_, index) => data.get('question-' + index));
+    if (answers.some(answer => answer === null)) {
+      status('Answer all questions before submitting.');
+      return;
+    }
+    transition('submit', answers.map(Number), attested);
   });
   content.focus({ preventScroll: true });
   window.scrollTo(0, 0);
@@ -331,13 +417,13 @@ function setupBrowserNarration(lesson) {
   synth?.getVoices();
 }
 
-async function transition(name, answers) {
+async function transition(name, answers, attested) {
   if (failed || transitioning || !focused()) return;
   transitioning = true;
   const button = $('next');
   if (button) button.disabled = true;
   try {
-    const updated = await action(name, answers);
+    const updated = await action(name, answers, attested);
     if (name === 'audio_end' && updated.phase === 'practice') {
       player = undefined;
       state = updated;
@@ -395,3 +481,4 @@ window.setInterval(pulse, 2500);
 
 if (accessToken && config.publishableKey) open();
 else showLogin();
+
