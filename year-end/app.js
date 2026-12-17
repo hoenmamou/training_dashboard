@@ -4,7 +4,14 @@ const $ = id => document.getElementById(id);
 const content = $('content');
 const outline = $('outline');
 const tab = crypto.randomUUID();
-const sessionKey = 'hoen-eoy-staff-session';
+const sessionKey = 'hoen-eoy-learner-ticket';
+const joinKey = 'hoen-eoy-office-link';
+const linkJoin = new URLSearchParams(location.hash.slice(1)).get('join');
+if (linkJoin) {
+  sessionStorage.setItem(joinKey, linkJoin);
+  history.replaceState(history.state, '', location.pathname + location.search);
+}
+const join = sessionStorage.getItem(joinKey);
 const base = config.supabaseUrl;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const focused = () => document.visibilityState === 'visible' && document.hasFocus();
@@ -12,7 +19,7 @@ const clock = ms => {
   const seconds = Math.max(0, Math.ceil(ms / 1000));
   return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
 };
-let accessToken = sessionStorage.getItem(sessionKey);
+let ticket = localStorage.getItem(sessionKey);
 let state;
 let player;
 let lastPlaybackPosition;
@@ -25,17 +32,20 @@ function status(message) {
   if (box) box.textContent = message;
 }
 
-function action(name, answers) {
+function action(name, answers, attested, fullName) {
   const task = pending.then(async () => {
-    const response = await fetch(base + '/functions/v1/end-of-year-dsw', {
+    const beginning = name === 'begin';
+    const response = await fetch(base + '/functions/v1/eoy-name-intake', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', apikey: config.publishableKey, Authorization: 'Bearer ' + accessToken },
-      body: JSON.stringify({ tab, action: name, answers }),
+      headers: { 'Content-Type': 'application/json', apikey: config.publishableKey },
+      body: JSON.stringify(beginning
+        ? { action: name, tab, name: fullName, join }
+        : { action: name, tab, ticket, answers, attested }),
     });
     const data = await response.json().catch(() => ({}));
-    if (response.status === 401) {
-      accessToken = null;
-      sessionStorage.removeItem(sessionKey);
+    if (response.status === 401 && !beginning) {
+      ticket = null;
+      localStorage.removeItem(sessionKey);
     }
     if (!response.ok) throw new Error(data.error || 'The training server did not accept this request.');
     return data;
@@ -47,45 +57,54 @@ function action(name, answers) {
 function showError(error) {
   failed = true;
   player?.pause();
-  if (!accessToken) {
+  if (!ticket) {
     state = null;
-    showLogin(error.message);
+    showStart(error.message);
     return;
   }
   status(error.message || 'Training connection interrupted.');
   $('reopen')?.removeAttribute('hidden');
 }
 
-function showLogin(message = '') {
+function showStart(message = '') {
   outline.hidden = true;
+  const available = join && config.publishableKey;
   content.innerHTML = `<div class="eyebrow">Louisiana HCBS continuing education</div>
     <h1>2026 End-of-Year DSW Training</h1>
     <p>This course counts toward the annual eight hours of continuing education for current DSWs.</p>
     <p>Work through nine narrated modules, complete the practice activities and pass the final assessment.</p>
     <p>Allow about 50 minutes for a first-attempt completion. Breaks and retakes can add time.</p>
-    <form id="login">
-      <label for="email">Staff email</label><input id="email" type="email" autocomplete="username" required>
-      <label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required>
-      <button type="submit" ${config.publishableKey ? '' : 'disabled'}>Sign in</button>
-    </form>
-    <p class="status" id="status" role="status">${esc(message || (config.publishableKey ? '' : 'Staff sign-in is pending course setup.'))}</p>`;
-  $('login').addEventListener('submit', async event => {
+    ${available ? `<form id="start-training">
+      <label for="full-name">Full legal name</label>
+      <input id="full-name" type="text" autocomplete="name" maxlength="120" required>
+      <button type="submit">Start training</button>
+    </form>` : '<p>Open the shared training link from the office to start.</p>'}
+    <p class="status" id="status" role="status">${esc(message)}</p>`;
+  const field = $('full-name');
+  if (!field) return;
+  field.focus();
+  $('start-training').addEventListener('submit', async event => {
     event.preventDefault();
     const button = event.currentTarget.querySelector('button');
+    if (button.disabled) return;
+    const fullName = field.value.trim().replace(/\s+/g, ' ');
+    if (fullName.length < 2) {
+      status('Enter your full legal name to start training.');
+      field.focus();
+      return;
+    }
     button.disabled = true;
+    failed = false;
     try {
-      const response = await fetch(base + '/auth/v1/token?grant_type=password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', apikey: config.publishableKey },
-        body: JSON.stringify({ email: $('email').value.trim(), password: $('password').value }),
-      });
-      if (!response.ok) throw new Error('Sign-in failed. Check your staff email and password or contact the office.');
-      const data = await response.json();
-      accessToken = data.access_token;
-      sessionStorage.setItem(sessionKey, accessToken);
-      await open();
+      const record = await action('begin', undefined, undefined, fullName);
+      if (typeof record.ticket !== 'string' || !record.ticket) {
+        throw new Error('The training session could not be started. Please try again.');
+      }
+      ticket = record.ticket;
+      localStorage.setItem(sessionKey, ticket);
+      render(record);
     } catch (error) {
-      status(error.message);
+      status(error instanceof TypeError ? 'The connection was interrupted. Please try again.' : error.message);
       button.disabled = false;
     }
   });
@@ -96,9 +115,31 @@ async function open() {
   try {
     render(await action('open'));
   } catch (error) {
-    if (!state) showLogin(error.message);
-    else showError(error);
+    if (!state && !ticket) showStart(error.message);
+    else {
+      if (!state) {
+        outline.hidden = true;
+        content.innerHTML = `<h1>Resume your training</h1>
+          <p id="status" class="status" role="status">${esc(error.message)}</p>
+          <div class="actions"><button id="reopen" type="button">Resume training</button>
+          <button id="logout" class="secondary" type="button">Use a different name</button></div>`;
+        $('reopen').onclick = open;
+        $('logout').onclick = resetSession;
+      } else showError(error);
+    }
   }
+}
+
+async function resetSession() {
+  if (state?.phase !== 'complete' && !window.confirm('End this session on this device? You will need to start from the beginning if you return.')) return;
+  await pause();
+  const previous = player;
+  player = undefined;
+  previous?.pause();
+  ticket = null;
+  state = null;
+  localStorage.removeItem(sessionKey);
+  showStart();
 }
 
 function renderOutline() {
@@ -111,9 +152,12 @@ function renderOutline() {
 }
 
 function assessment() {
+  const final = state.phase === 'final';
   return `<form id="assessment">${state.quiz.map((item, index) => `<fieldset><legend>${index + 1}. ${esc(item.prompt)}</legend>
     ${item.options.map((option, value) => `<label><input type="radio" name="question-${index}" value="${value}" required> <span>${esc(option)}</span></label>`).join('')}
-    </fieldset>`).join('')}<button id="next" type="submit" ${state.phase === 'final' && state.final_ms < 180000 ? 'disabled' : ''}>Submit answers</button></form>`;
+    </fieldset>`).join('')}
+    ${final ? '<fieldset><legend>Training confirmation</legend><label><input type="checkbox" name="attestation" value="yes" required> <span>I completed this training and answered the final assessment questions myself.</span></label></fieldset>' : ''}
+    <button id="next" type="submit" ${final && state.final_ms < 180000 ? 'disabled' : ''}>Submit answers</button></form>`;
 }
 
 function timer(label, value) {
@@ -161,15 +205,9 @@ function render(updated) {
   content.innerHTML = `${state.phase === 'complete' ? '' : `<p class="eyebrow">${final ? 'Course assessment' : 'Module ' + state.ordinal + ' of 9'}</p>
     <h1>${esc(final ? 'Final assessment' : lesson.title)}</h1>`}${body}
     <p id="status" class="status" role="status">${esc(notice)}</p>
-    <div class="actions"><button id="reopen" class="secondary" hidden>Reopen training session</button><button id="logout" class="secondary">Sign out</button></div>`;
+    <div class="actions"><button id="reopen" class="secondary" hidden>Reopen training session</button><button id="logout" class="secondary">Use a different name</button></div>`;
   $('reopen').onclick = open;
-  $('logout').onclick = async () => {
-    await pause();
-    accessToken = null;
-    state = null;
-    sessionStorage.removeItem(sessionKey);
-    showLogin();
-  };
+  $('logout').onclick = resetSession;
   if (state.phase === 'audio') {
     if (lesson.audio_mode === 'browser-google') setupBrowserNarration(lesson);
     else setupAudio(lesson);
@@ -178,7 +216,17 @@ function render(updated) {
   $('assessment')?.addEventListener('submit', event => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
-    transition('submit', state.quiz.map((_, index) => Number(data.get('question-' + index))));
+    const attested = final ? data.get('attestation') === 'yes' : undefined;
+    if (final && !attested) {
+      status('Confirm that you completed the training yourself before submitting.');
+      return;
+    }
+    const answers = state.quiz.map((_, index) => data.get('question-' + index));
+    if (answers.some(answer => answer === null)) {
+      status('Answer all questions before submitting.');
+      return;
+    }
+    transition('submit', answers.map(Number), attested);
   });
   content.focus({ preventScroll: true });
   window.scrollTo(0, 0);
@@ -331,13 +379,13 @@ function setupBrowserNarration(lesson) {
   synth?.getVoices();
 }
 
-async function transition(name, answers) {
+async function transition(name, answers, attested) {
   if (failed || transitioning || !focused()) return;
   transitioning = true;
   const button = $('next');
   if (button) button.disabled = true;
   try {
-    const updated = await action(name, answers);
+    const updated = await action(name, answers, attested);
     if (name === 'audio_end' && updated.phase === 'practice') {
       player = undefined;
       state = updated;
@@ -365,7 +413,7 @@ function refreshTimer(data) {
 
 let pulsing = false;
 async function pulse() {
-  if (pulsing || transitioning || ($('play')?.disabled && state?.phase === 'practice') || failed || !state || !accessToken || !focused() || state.phase === 'complete') return;
+  if (pulsing || transitioning || ($('play')?.disabled && state?.phase === 'practice') || failed || !state || !ticket || !focused() || state.phase === 'complete') return;
   if (state.phase === 'audio') {
     if (!player || player.paused || player.ended || player.seeking || player.readyState < 3) return;
     const position = player.currentTime;
@@ -379,7 +427,7 @@ async function pulse() {
 }
 
 async function pause() {
-  if (!accessToken || !state || failed || state.phase === 'complete') return;
+  if (!ticket || !state || failed || state.phase === 'complete') return;
   try { await action('pause'); }
   catch (error) { showError(error); }
 }
@@ -393,5 +441,6 @@ window.addEventListener('focus', pulse);
 document.addEventListener('visibilitychange', () => focused() ? pulse() : loseFocus());
 window.setInterval(pulse, 2500);
 
-if (accessToken && config.publishableKey) open();
-else showLogin();
+if (ticket && config.publishableKey) open();
+else showStart();
+
